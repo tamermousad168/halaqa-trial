@@ -62,21 +62,39 @@ import { Room, RoomEvent, Track, createLocalAudioTrack, VideoPresets } from "htt
 
 const LK_URL = "wss://alfurkan-ana1ejng.livekit.cloud";
 const LK_HTTP = "https://alfurkan-ana1ejng.livekit.cloud";
-const params = new URLSearchParams(location.hash.slice(1));
-const CFG = {
-  room: params.get("r") || "",
-  token: params.get("t") || "",
-  admin: params.get("a") || "",
-  role: params.get("role") || "student",
-  name: params.get("n") || "",
-};
-const isTeacher = CFG.role === "teacher";
+const qs = new URLSearchParams(location.search);
+const hs = new URLSearchParams(location.hash.slice(1));
 const $ = (id) => document.getElementById(id);
 const statusEl = $("status");
 function setStatus(msg) { statusEl.textContent = msg || ""; }
 
+let CFG = {
+  room: qs.get("r") || hs.get("r") || "",
+  token: qs.get("t") || hs.get("t") || "",
+  admin: qs.get("a") || hs.get("a") || "",
+  role: qs.get("role") || hs.get("role") || "student",
+  name: qs.get("n") || hs.get("n") || "",
+};
+
+const code = (qs.get("c") || hs.get("c") || "").trim();
+if (code) {
+  setStatus("جاري تحميل إعداد الغرفة…");
+  try {
+    const res = await fetch("rooms/" + encodeURIComponent(code) + ".json", { cache: "no-store" });
+    if (!res.ok) throw new Error(String(res.status));
+    const j = await res.json();
+    CFG = { room: j.room || "", token: j.token || "", admin: j.admin || "", role: j.role || "student", name: j.name || "" };
+    setStatus("");
+  } catch (e) {
+    setStatus("كود الغرفة غير صحيح أو منتهي.");
+    throw e;
+  }
+}
+
+const isTeacher = CFG.role === "teacher";
+
 if (!CFG.room || !CFG.token) {
-  setStatus("الرابط ناقص. لازم يحتوي على اسم الغرفة والتوكن.");
+  setStatus("الرابط ناقص. افتح اللينك اللي اتبعتلك كامل.");
   throw new Error("missing config");
 }
 
