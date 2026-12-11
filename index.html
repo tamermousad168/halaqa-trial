@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>حلقة القرآن — غرفة تجريبية</title>
+<style>
+  :root { --green:#0E7A45; --dark:#0B5D36; --ink:#3D4A43; --bg:#0F1B14; --card:#16241C; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; background:var(--bg); color:#fff; }
+  header { display:flex; align-items:center; gap:10px; padding:12px 14px; background:var(--dark); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:15px; margin:0; flex:1; font-weight:700; }
+  .badge { font-size:11px; padding:3px 8px; border-radius:999px; background:rgba(255,255,255,.15); }
+  .live { background:#B00020; }
+  main { padding:10px; display:flex; flex-direction:column; gap:10px; }
+  .tile { position:relative; border-radius:16px; overflow:hidden; background:#000; aspect-ratio:16/9; }
+  .tile video { width:100%; height:100%; object-fit:cover; display:block; }
+  .tile .name { position:absolute; bottom:8px; right:8px; font-size:12px; background:rgba(0,0,0,.55); padding:4px 10px; border-radius:999px; }
+  .tile .off { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#7f8c85; font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; }
+  .grid .tile { aspect-ratio:4/3; border-radius:12px; }
+  .grid .tile .name { font-size:10px; padding:2px 7px; bottom:5px; right:5px; }
+  .row { display:flex; align-items:center; gap:8px; background:var(--card); border-radius:12px; padding:8px 10px; }
+  .row .nm { flex:1; font-size:13px; }
+  .row .st { font-size:11px; color:#9fb3a8; }
+  button { font-family:inherit; font-weight:700; border:0; border-radius:12px; padding:10px 14px; font-size:13px; background:#F1EEE5; color:var(--ink); cursor:pointer; }
+  button.on { background:var(--green); color:#fff; }
+  button.danger { background:#B00020; color:#fff; }
+  button:disabled { opacity:.45; }
+  .actions { display:flex; flex-wrap:wrap; gap:8px; }
+  .actions button { flex:1 1 30%; }
+  .notice { background:#3b2f10; border:1px solid #7a6410; color:#ffe9a3; border-radius:12px; padding:10px; font-size:13px; display:flex; gap:8px; align-items:center; }
+  .notice button { padding:6px 10px; font-size:12px; }
+  .status { font-size:12px; color:#9fb3a8; padding:0 4px; min-height:16px; }
+  .hidden { display:none !important; }
+  .unmute { position:fixed; inset:0; background:rgba(0,0,0,.85); z-index:50; display:flex; align-items:center; justify-content:center; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">حلقة القرآن</h1>
+  <span class="badge" id="role">—</span>
+  <span class="badge" id="live">غير متصل</span>
+</header>
+<main>
+  <div class="status" id="status"></div>
+  <div class="tile" id="mainTile">
+    <video id="mainVideo" autoplay playsinline muted></video>
+    <div class="off" id="mainOff">الكاميرا مقفولة</div>
+    <div class="name" id="mainName">—</div>
+  </div>
+  <div class="grid" id="grid"></div>
+  <div class="notice hidden" id="notice"><span id="noticeText"></span><button id="noticeYes">موافق</button><button id="noticeNo">رفض</button></div>
+  <div class="actions" id="actions"></div>
+  <div id="people"></div>
+  <div id="audioSink" style="display:none"></div>
+</main>
+<div class="unmute hidden" id="unmute"><button id="unmuteBtn">اضغط لتشغيل الصوت</button></div>
+
+<script type="module">
+import { Room, RoomEvent, Track, createLocalAudioTrack, VideoPresets } from "https://cdn.jsdelivr.net/npm/livekit-client@2/+esm";
+
+const LK_URL = "wss://alfurkan-ana1ejng.livekit.cloud";
+const LK_HTTP = "https://alfurkan-ana1ejng.livekit.cloud";
+const params = new URLSearchParams(location.hash.slice(1));
+const CFG = {
+  room: params.get("r") || "",
+  token: params.get("t") || "",
+  admin: params.get("a") || "",
+  role: params.get("role") || "student",
+  name: params.get("n") || "",
+};
+const isTeacher = CFG.role === "teacher";
+const $ = (id) => document.getElementById(id);
+const statusEl = $("status");
+function setStatus(msg) { statusEl.textContent = msg || ""; }
+
+if (!CFG.room || !CFG.token) {
+  setStatus("الرابط ناقص. لازم يحتوي على اسم الغرفة والتوكن.");
+  throw new Error("missing config");
+}
+
+const room = new Room({ adaptiveStream: true, dynacast: true });
+const videos = new Map(); // identity -> HTMLVideoElement
+let localAudio = null;
+let camOn = false, micOn = false, allowCam = false;
+
+/* ---------- server-side controls (teacher only) ---------- */
+async function twirp(method, body) {
+  const r = await fetch(`${LK_HTTP}/twirp/livekit.RoomService/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${CFG.admin}` },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`${method} ${r.status} ${text.slice(0, 120)}`);
+  return text ? JSON.parse(text) : {};
+}
+const MIC = 2, CAM = 1;
+async function listParts() {
+  const res = await twirp("ListParticipants", { room: CFG.room });
+  return res.participants || [];
+}
+async function setMic(identity, muted) {
+  const parts = await listParts();
+  const p = parts.find((x) => x.identity === identity);
+  const sid = (p?.tracks || []).find((t) => t.type === 0)?.sid;
+  if (sid) await twirp("mutePublishedTrack", { room: CFG.room, identity, track_sid: sid, muted });
+}
+async function setCamera(identity, allowed) {
+  await twirp("UpdateParticipant", {
+    room: CFG.room, identity,
+    permission: { can_publish: true, can_subscribe: true, can_publish_data: true, can_publish_sources: allowed ? [MIC, CAM] : [MIC] },
+  });
+  const parts = await listParts();
+  const p = parts.find((x) => x.identity === identity);
+  const vsid = (p?.tracks || []).find((t) => t.type === 1)?.sid;
+  if (vsid) await twirp("mutePublishedTrack", { room: CFG.room, identity, track_sid: vsid, muted: !allowed });
+}
+
+/* ---------- rendering ---------- */
+function paintTile(el, track, name, mutedCam) {
+  let video = el.querySelector("video");
+  if (!video) {
+    video = document.createElement("video");
+    video.autoplay = true; video.playsInline = true; video.muted = el.id === "mainTile" && isTeacher;
+    el.insertBefore(video, el.firstChild);
+  }
+  const off = el.querySelector(".off");
+  if (track) {
+    track.attach(video);
+    if (off) off.classList.add("hidden");
+  } else {
+    if (off) off.classList.remove("hidden");
+  }
+  const nm = el.querySelector(".name");
+  if (nm) nm.textContent = name || "—";
+}
+
+function renderMain() {
+  const teacher = [...room.remoteParticipants.values()].find((p) => p.identity.startsWith("teacher")) || room.localParticipant;
+  const ident = teacher.identity;
+  const cam = teacher.getTrackPublication(Track.Source.Camera);
+  const name = teacher.name || ident;
+  paintTile($("mainTile"), cam && !cam.isMuted ? cam.track : null, name, cam?.isMuted);
+  // mirror local camera
+  const mv = $("mainVideo");
+  mv.style.transform = teacher === room.localParticipant ? "scaleX(-1)" : "none";
+}
+
+function renderGrid() {
+  const grid = $("grid");
+  const others = [...room.remoteParticipants.values()].filter((p) => !p.identity.startsWith("teacher"));
+  const seen = new Set();
+  others.forEach((p) => {
+    seen.add(p.identity);
+    let tile = grid.querySelector(`[data-id="${p.identity}"]`);
+    if (!tile) {
+      tile = document.createElement("div");
+      tile.className = "tile"; tile.dataset.id = p.identity;
+      tile.innerHTML = '<video autoplay playsinline></video><div class="off">الكاميرا مقفولة</div><div class="name"></div>';
+      grid.appendChild(tile);
+    }
+    const cam = p.getTrackPublication(Track.Source.Camera);
+    paintTile(tile, cam && !cam.isMuted ? cam.track : null, p.name || p.identity);
+  });
+  [...grid.querySelectorAll(".tile")].forEach((t) => { if (!seen.has(t.dataset.id)) t.remove(); });
+}
+
+function renderPeople() {
+  const box = $("people");
+  const parts = [...room.remoteParticipants.values()];
+  box.innerHTML = "";
+  parts.forEach((p) => {
+    const mic = p.getTrackPublication(Track.Source.Microphone);
+    const cam = p.getTrackPublication(Track.Source.Camera);
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<span class="nm">${p.name || p.identity}</span>
+      <span class="st">${mic && !mic.isMuted ? "مايك مفتوح" : "مايك مقفول"} · ${cam && !cam.isMuted ? "كاميرا شغالة" : "كاميرا مقفولة"}</span>`;
+    if (isTeacher && CFG.admin) {
+      const micBtn = document.createElement("button");
+      micBtn.textContent = mic && !mic.isMuted ? "اقفل المايك" : "افتح المايك";
+      micBtn.onclick = async () => { try { await setMic(p.identity, !(mic && !mic.isMuted)); } catch (e) { setStatus(String(e.message || e)); } };
+      const camBtn = document.createElement("button");
+      const camLive = cam && !cam.isMuted;
+      camBtn.textContent = camLive ? "اقفل الكاميرا" : "افتح الكاميرا";
+      camBtn.className = camLive ? "danger" : "";
+      camBtn.onclick = async () => { try { await setCamera(p.identity, !camLive); } catch (e) { setStatus(String(e.message || e)); } };
+      row.appendChild(micBtn); row.appendChild(camBtn);
+    }
+    box.appendChild(row);
+  });
+}
+
+function renderActions() {
+  const a = $("actions");
+  a.innerHTML = "";
+  const micBtn = document.createElement("button");
+  micBtn.textContent = micOn ? "اقفل المايك" : "افتح المايك";
+  micBtn.className = micOn ? "on" : "";
+  micBtn.onclick = toggleMic;
+  a.appendChild(micBtn);
+
+  if (isTeacher) {
+    const camBtn = document.createElement("button");
+    camBtn.textContent = camOn ? "اقفل الكاميرا" : "افتح الكاميرا";
+    camBtn.className = camOn ? "on" : "";
+    camBtn.onclick = toggleCam;
+    a.appendChild(camBtn);
+    const muteAll = document.createElement("button");
+    muteAll.textContent = "كتم الجميع";
+    muteAll.onclick = async () => {
+      try {
+        for (const p of [...room.remoteParticipants.values()]) await setMic(p.identity, true);
+        setStatus("تم كتم الجميع");
+      } catch (e) { setStatus(String(e.message || e)); }
+    };
+    a.appendChild(muteAll);
+    const camAll = document.createElement("button");
+    camAll.textContent = "إغلاق كاميرات الجميع";
+    camAll.onclick = async () => {
+      try {
+        for (const p of [...room.remoteParticipants.values()]) await setCamera(p.identity, false);
+        setStatus("تم إغلاق كاميرات الجميع");
+      } catch (e) { setStatus(String(e.message || e)); }
+    };
+    a.appendChild(camAll);
+  } else {
+    const camBtn = document.createElement("button");
+    camBtn.textContent = camOn ? "اقفل الكاميرا" : "افتح الكاميرا";
+    camBtn.className = camOn ? "on" : "";
+    camBtn.onclick = toggleCam;
+    a.appendChild(camBtn);
+    const req = document.createElement("button");
+    req.textContent = "اطلب من الشيخ";
+    req.onclick = async () => {
+      try {
+        await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ type: "request", name: room.localParticipant.name || "طالب" })), { reliable: true });
+        setStatus("تم إرسال الطلب للشيخ");
+      } catch (e) { setStatus(String(e.message || e)); }
+    };
+    a.appendChild(req);
+  }
+}
+
+function renderAll() { renderMain(); renderGrid(); renderPeople(); renderActions(); }
+
+/* ---------- local media ---------- */
+async function toggleMic() {
+  try {
+    if (micOn) {
+      await room.localParticipant.setMicrophoneEnabled(false);
+      if (localAudio) { localAudio.stop(); localAudio = null; }
+      micOn = false;
+    } else {
+      await room.localParticipant.setMicrophoneEnabled(true, { echoCancellation: true, noiseSuppression: false, autoGainControl: false });
+      micOn = true;
+    }
+  } catch (e) { setStatus(String(e.message || e)); }
+  renderActions();
+}
+async function toggleCam() {
+  try {
+    if (camOn) { await room.localParticipant.setCameraEnabled(false); camOn = false; }
+    else { await room.localParticipant.setCameraEnabled(true, { resolution: VideoPresets.h360.resolution }); camOn = true; }
+  } catch (e) {
+    setStatus("مش مسموح تفتح الكاميرا دلوقتي. اطلب من الشيخ.");
+  }
+  renderAll();
+}
+
+/* ---------- events ---------- */
+room.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+  if (track.kind === Track.Kind.Audio) {
+    const el = track.attach();
+    el.autoplay = true;
+    $("audioSink").appendChild(el);
+    el.play?.().catch(() => { $("unmute").classList.remove("hidden"); });
+  }
+  renderAll();
+});
+room.on(RoomEvent.TrackUnsubscribed, (track) => { track.detach().forEach((e) => e.remove()); renderAll(); });
+room.on(RoomEvent.ParticipantConnected, renderAll);
+room.on(RoomEvent.ParticipantDisconnected, renderAll);
+room.on(RoomEvent.TrackMuted, renderAll);
+room.on(RoomEvent.TrackUnmuted, renderAll);
+room.on(RoomEvent.TrackPublished, renderAll);
+room.on(RoomEvent.TrackUnpublished, renderAll);
+room.on(RoomEvent.LocalTrackPublished, renderAll);
+room.on(RoomEvent.LocalTrackUnpublished, renderAll);
+room.on(RoomEvent.ConnectionQualityChanged, renderAll);
+room.on(RoomEvent.DataReceived, (payload, participant) => {
+  if (!isTeacher) return;
+  try {
+    const msg = JSON.parse(new TextDecoder().decode(payload));
+    if (msg.type === "request") {
+      $("noticeText").textContent = `${msg.name} بيطلب يفتح المايك/الكاميرا`;
+      $("notice").classList.remove("hidden");
+      $("noticeYes").onclick = async () => {
+        try { if (participant) { await setMic(participant.identity, false); await setCamera(participant.identity, true); } setStatus("تم السماح"); } catch (e) { setStatus(String(e.message || e)); }
+        $("notice").classList.add("hidden");
+      };
+      $("noticeNo").onclick = () => $("notice").classList.add("hidden");
+    }
+  } catch {}
+});
+
+$("unmuteBtn").onclick = () => {
+  document.querySelectorAll("#audioSink audio").forEach((a) => a.play().catch(() => {}));
+  $("unmute").classList.add("hidden");
+};
+
+/* ---------- connect ---------- */
+$("role").textContent = isTeacher ? "الشيخ" : "طالب";
+$("title").textContent = CFG.name || "حلقة القرآن";
+try {
+  await room.connect(LK_URL, CFG.token);
+  $("live").textContent = "متصل"; $("live").classList.add("live");
+  if (isTeacher) {
+    try { await room.localParticipant.setCameraEnabled(true, { resolution: VideoPresets.h360.resolution }); camOn = true; } catch (e) { setStatus("الكاميرا مش متاحة على الجهاز"); }
+  }
+  renderAll();
+} catch (e) {
+  setStatus("تعذر الدخول للغرفة: " + String(e.message || e));
+}
+</script>
+</body>
+</html>
